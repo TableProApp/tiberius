@@ -280,12 +280,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.ensure_not_poisoned()?;
         let packet_size = (self.context.packet_size() as usize) - HEADER_BYTES;
 
-        // A value that fails to encode sends nothing, so the previous
-        // response stays flushed; `write_to_wire` marks the stream unflushed
-        // once a packet goes out. Marking it here left the next request
-        // draining a response that never comes.
+        // Unflushed only once the request has encoded: a value that fails to
+        // encode sends nothing, and the next request would drain a response
+        // that never comes. An empty payload (a GSSAPI step with no token
+        // left) still waits for the server's reply.
         let mut payload = BytesMut::new();
         item.encode(&mut payload)?;
+        self.flushed = false;
 
         // Mark the connection poisoned across the multi-packet write; a clean
         // completion clears it below. A future dropped mid-loop leaves it set.
