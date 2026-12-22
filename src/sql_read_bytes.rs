@@ -123,13 +123,12 @@ macro_rules! varchar_reader {
                 let len = me.length.unwrap();
                 let buf = me.buf.as_mut().unwrap();
 
-                // Everything's read, we can return the string.
+                // Everything's read, we can return the string. A name the
+                // server sends can hold a lone surrogate (an nvarchar that was
+                // never checked), so it decodes lossily: failing here would
+                // abandon the rest of the response and the connection with it.
                 if *me.read == len {
-                    let s = String::from_utf16(&buf).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-16 data.")
-                    })?;
-
-                    return Poll::Ready(Ok(s));
+                    return Poll::Ready(Ok(String::from_utf16_lossy(buf)));
                 }
 
                 // Read the utf-16 data
@@ -146,12 +145,7 @@ macro_rules! varchar_reader {
                     }
                 }
 
-                // Everything's read, we can return the string.
-                let s = String::from_utf16(&buf).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-16 data.")
-                })?;
-
-                return Poll::Ready(Ok(s));
+                return Poll::Ready(Ok(String::from_utf16_lossy(buf)));
             }
         }
     };
@@ -507,14 +501,20 @@ mod tests {
         assert!(buf.into_sql_read_bytes().read_b_varchar().await.is_err());
     }
 
-    // A lone UTF-16 surrogate makes `String::from_utf16` fail — exercises the
-    // invalid-UTF-16 error mapping at the end of the varchar reader.
+    // A lone UTF-16 surrogate in a name reads as U+FFFD, and the reader moves
+    // on to what follows it.
     #[tokio::test]
-    async fn b_varchar_invalid_utf16_error() {
+    async fn b_varchar_and_us_varchar_replace_a_lone_surrogate() {
         let mut buf = BytesMut::new();
-        buf.put_u8(1);
+        buf.put_u8(2);
         buf.put_u16_le(0xD800); // unpaired high surrogate
-        assert!(buf.into_sql_read_bytes().read_b_varchar().await.is_err());
+        buf.put_u16_le(0x0061);
+        buf.put_u16_le(2);
+        buf.put_u16_le(0x0062);
+        buf.put_u16_le(0xDC00); // unpaired low surrogate
+        let mut reader = buf.into_sql_read_bytes();
+        assert_eq!(reader.read_b_varchar().await.unwrap(), "\u{fffd}a");
+        assert_eq!(reader.read_us_varchar().await.unwrap(), "b\u{fffd}");
     }
 }
 

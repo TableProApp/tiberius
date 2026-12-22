@@ -117,9 +117,8 @@ impl fmt::Display for TokenEnvChange {
 }
 
 /// Read a `B_VARCHAR`: a single `u8` UTF-16 code-unit count followed by that
-/// many little-endian `u16` code units, decoded strictly as UTF-16. Kept
-/// behavior-identical to the inlined copies it replaces (a `FromUtf16Error`
-/// surfaces as `Error::Utf16` via `?`).
+/// many little-endian `u16` code units. A database name can hold a lone
+/// surrogate, so it decodes lossily rather than failing the token.
 fn read_b_varchar<R: Read>(buf: &mut R) -> crate::Result<String> {
     let len = buf.read_u8()? as usize;
     let mut units = vec![0u16; len];
@@ -128,7 +127,7 @@ fn read_b_varchar<R: Read>(buf: &mut R) -> crate::Result<String> {
         *unit = buf.read_u16::<LittleEndian>()?;
     }
 
-    Ok(String::from_utf16(&units[..])?)
+    Ok(String::from_utf16_lossy(&units[..]))
 }
 
 impl TokenEnvChange {

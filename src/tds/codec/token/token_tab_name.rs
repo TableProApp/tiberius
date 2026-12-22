@@ -107,9 +107,7 @@ impl TokenTabName {
                     pos += 2;
                 }
 
-                let part = String::from_utf16(&units).map_err(|_| {
-                    Error::Protocol("TABNAME token part is not valid UTF-16".into())
-                })?;
+                let part = String::from_utf16_lossy(&units);
 
                 parts.push(part);
             }

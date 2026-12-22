@@ -1,4 +1,4 @@
-use crate::{tds::codec::FeatureLevel, Error, SqlReadBytes};
+use crate::{tds::codec::FeatureLevel, SqlReadBytes};
 use byteorder::{LittleEndian, ReadBytesExt};
 use futures_util::io::AsyncReadExt;
 use std::fmt;
@@ -37,8 +37,10 @@ fn read_utf16(cur: &mut Cursor<&[u8]>, char_count: usize) -> crate::Result<Strin
     for _ in 0..char_count {
         units.push(cur.read_u16::<LittleEndian>()?);
     }
-    String::from_utf16(&units)
-        .map_err(|_| Error::Protocol("ERROR/INFO token string is not valid UTF-16".into()))
+    // A message can quote a value holding a lone surrogate, such as a failed
+    // conversion of an nvarchar, so it decodes lossily: the error is the
+    // server's answer and the connection stays usable.
+    Ok(String::from_utf16_lossy(&units))
 }
 
 fn read_us_varchar(cur: &mut Cursor<&[u8]>) -> crate::Result<String> {
@@ -242,6 +244,35 @@ mod tests {
             .unwrap();
 
         assert_eq!(decoded, sample());
+    }
+
+    #[tokio::test]
+    async fn decode_replaces_a_lone_surrogate_in_the_message() {
+        use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
+        use bytes::{BufMut, BytesMut};
+
+        let mut body = BytesMut::new();
+        body.put_u32_le(245); // code
+        body.put_u8(1); // state
+        body.put_u8(16); // class
+        body.put_u16_le(3); // message: "a", a lone high surrogate, "b"
+        body.put_u16_le(0x61);
+        body.put_u16_le(0xD800);
+        body.put_u16_le(0x62);
+        body.put_u8(0); // server
+        body.put_u8(0); // procedure
+        body.put_u32_le(1); // line
+
+        let mut buf = BytesMut::new();
+        buf.put_u16_le(body.len() as u16);
+        buf.extend_from_slice(&body);
+
+        let decoded = TokenError::decode(&mut buf.into_sql_read_bytes())
+            .await
+            .unwrap();
+
+        assert_eq!(decoded.code(), 245);
+        assert_eq!(decoded.message(), "a\u{fffd}b");
     }
 
     #[tokio::test]
