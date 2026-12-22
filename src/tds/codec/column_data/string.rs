@@ -1,71 +1,122 @@
-use std::borrow::Cow;
-
-use crate::{error::Error, sql_read_bytes::SqlReadBytes, tds::Collation, VarLenType};
+use crate::{
+    error::Error,
+    sql_read_bytes::SqlReadBytes,
+    tds::{Collation, Context},
+    ColumnData, VarLenType,
+};
 
 pub(crate) async fn decode<R>(
     src: &mut R,
     ty: VarLenType,
     len: usize,
     collation: Option<Collation>,
-) -> crate::Result<Option<Cow<'static, str>>>
+) -> crate::Result<ColumnData<'static>>
 where
     R: SqlReadBytes + Unpin,
 {
     use VarLenType::*;
 
-    let data = super::plp::decode(src, len).await?;
+    let Some(buf) = super::plp::decode(src, len).await? else {
+        return Ok(ColumnData::String(None));
+    };
 
-    match (data, ty) {
+    match ty {
         // Codepages other than UTF
-        (Some(buf), BigChar) | (Some(buf), BigVarChar) => {
+        BigChar | BigVarChar => {
             let collation = collation
                 .as_ref()
                 .ok_or_else(|| Error::Protocol("string column missing collation".into()))?;
-            let codec = collation.codec()?;
 
-            let value = if src.context().lossy_codepage() {
-                codec.decode_lossy(buf.as_ref())
-            } else {
-                codec
-                    .decode(buf.as_ref())
-                    .ok_or_else(|| Error::Encoding("invalid sequence".into()))?
-            };
-
-            Ok(Some(value.into()))
+            code_page(src.context(), collation, buf, "invalid sequence")
         }
         // UTF-16
-        (Some(buf), _) => {
+        _ => {
             if buf.len() % 2 != 0 {
                 return Err(Error::Protocol("nvarchar: invalid plp length".into()));
             }
 
-            // Decode UTF-16LE straight from the byte pairs, without first
-            // collecting an intermediate `Vec<u16>` (one fewer full-buffer
-            // allocation + copy per value).
-            let units = buf.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
-
-            // NVARCHAR/NCHAR may be decoded losslessly when the connection opted
-            // in (`Config::lossy_utf16_decoding`), replacing invalid surrogates
-            // with U+FFFD so legacy rows holding unchecked UCS-2 stay readable.
-            // XML (`ty == Xml`, routed here from `xml::decode`) is always strict,
-            // regardless of the flag. Either way the `buf.len() % 2` guard above
-            // already rejected desynced (odd) lengths.
-            if matches!(ty, NChar | NVarchar) && src.context().lossy_utf16() {
-                let s: String = char::decode_utf16(units)
-                    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-                    .collect();
-                Ok(Some(s.into()))
-            } else {
-                // Strict: invalid surrogates error, matching the previous
-                // `String::from_utf16` behaviour.
-                let s = char::decode_utf16(units)
-                    .collect::<Result<String, _>>()
-                    .map_err(|_| Error::Protocol("nvarchar: invalid UTF-16 sequence".into()))?;
-                Ok(Some(s.into()))
-            }
+            utf16_value(src.context(), buf, || {
+                Error::Protocol("nvarchar: invalid UTF-16 sequence".into())
+            })
         }
-        _ => Ok(None),
     }
+}
+
+/// An XML value's UTF-16 text, decoded strictly whatever the connection's
+/// lossy or undecodable settings: the server validates XML.
+pub(crate) async fn decode_xml<R>(src: &mut R, len: usize) -> crate::Result<Option<String>>
+where
+    R: SqlReadBytes + Unpin,
+{
+    let Some(buf) = super::plp::decode(src, len).await? else {
+        return Ok(None);
+    };
+
+    if buf.len() % 2 != 0 {
+        return Err(Error::Protocol("nvarchar: invalid plp length".into()));
+    }
+
+    utf16(&buf)
+        .map(Some)
+        .ok_or_else(|| Error::Protocol("nvarchar: invalid UTF-16 sequence".into()))
+}
+
+/// A `CHAR`, `VARCHAR` or `TEXT` value from its collation's code page. A byte
+/// sequence the code page does not define reads as its bytes or lossily when
+/// the connection asked for either, and fails the read otherwise.
+pub(crate) fn code_page(
+    context: &Context,
+    collation: &Collation,
+    bytes: Vec<u8>,
+    strict_error: &'static str,
+) -> crate::Result<ColumnData<'static>> {
+    let codec = collation.codec()?;
+
+    if let Some(text) = codec.decode(&bytes) {
+        Ok(ColumnData::String(Some(text.into())))
+    } else if context.undecodable_strings_as_bytes() {
+        Ok(ColumnData::UndecodedString(bytes.into()))
+    } else if context.lossy_codepage() {
+        Ok(ColumnData::String(Some(codec.decode_lossy(&bytes).into())))
+    } else {
+        Err(Error::Encoding(strict_error.into()))
+    }
+}
+
+/// An `NCHAR`, `NVARCHAR` or `NTEXT` value from its UTF-16LE bytes, whose
+/// length the caller has checked is even. SQL Server stores unchecked UCS-2,
+/// so a value can hold a lone surrogate: it reads as its bytes or lossily
+/// when the connection asked for either, and as `strict_error` otherwise.
+pub(crate) fn utf16_value(
+    context: &Context,
+    bytes: Vec<u8>,
+    strict_error: impl FnOnce() -> Error,
+) -> crate::Result<ColumnData<'static>> {
+    match utf16(&bytes) {
+        Some(text) => Ok(ColumnData::String(Some(text.into()))),
+        None if context.undecodable_strings_as_bytes() => {
+            Ok(ColumnData::UndecodedString(bytes.into()))
+        }
+        None if context.lossy_utf16() => Ok(ColumnData::String(Some(
+            char::decode_utf16(code_units(&bytes))
+                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect::<String>()
+                .into(),
+        ))),
+        None => Err(strict_error()),
+    }
+}
+
+// Straight from the byte pairs, without an intermediate `Vec<u16>`.
+fn utf16(bytes: &[u8]) -> Option<String> {
+    char::decode_utf16(code_units(bytes))
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+fn code_units(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    pairs.iter().map(|pair| u16::from_le_bytes(*pair))
 }
 
 #[cfg(test)]
@@ -86,7 +137,76 @@ mod tests {
         let value = decode(&mut reader, VarLenType::NVarchar, 40, None)
             .await
             .expect("lossy nvarchar must decode malformed UTF-16");
-        assert_eq!(value.as_deref(), Some("\u{fffd}"));
+        assert_eq!(value, ColumnData::String(Some("\u{fffd}".into())));
+    }
+
+    // With undecodable strings read as bytes, a lone surrogate arrives as the
+    // code units the server sent, whatever the lossy setting, and a valid
+    // value still reads as text.
+    #[tokio::test]
+    async fn nvarchar_with_a_lone_surrogate_reads_as_its_bytes() {
+        for lossy in [false, true] {
+            let mut buf = BytesMut::new();
+            buf.put_u16_le(4);
+            buf.put_u16_le(0xD800);
+            buf.put_u16_le(0x0078);
+            buf.put_u16_le(2);
+            buf.put_u16_le(0xFFFD);
+
+            let mut reader = buf.into_sql_read_bytes();
+            reader.context_mut().set_lossy_utf16(lossy);
+            reader.context_mut().set_undecodable_strings_as_bytes(true);
+            let value = decode(&mut reader, VarLenType::NVarchar, 40, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                value,
+                ColumnData::UndecodedString(vec![0x00, 0xD8, 0x78, 0x00].into())
+            );
+            let stored = decode(&mut reader, VarLenType::NChar, 40, None)
+                .await
+                .unwrap();
+            assert_eq!(stored, ColumnData::String(Some("\u{fffd}".into())));
+        }
+    }
+
+    // A varchar byte its code page leaves undefined arrives as the bytes,
+    // whatever the lossy setting.
+    #[tokio::test]
+    async fn varchar_with_an_undefined_byte_reads_as_its_bytes() {
+        for lossy in [false, true] {
+            let mut buf = BytesMut::new();
+            buf.put_u16_le(3);
+            buf.put_slice(&[0x41, 0xA0, 0x42]); // 0xA0 is no character in code page 932
+
+            let mut reader = buf.into_sql_read_bytes();
+            reader.context_mut().set_lossy_codepage(lossy);
+            reader.context_mut().set_undecodable_strings_as_bytes(true);
+            let value = decode(
+                &mut reader,
+                VarLenType::BigVarChar,
+                40,
+                Some(Collation::new(0x0411, 0)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                value,
+                ColumnData::UndecodedString(vec![0x41, 0xA0, 0x42].into())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn xml_stays_strict_with_undecodable_strings_as_bytes() {
+        let mut buf = BytesMut::new();
+        buf.put_u16_le(2);
+        buf.put_u16_le(0xD800);
+
+        let mut reader = buf.into_sql_read_bytes();
+        reader.context_mut().set_undecodable_strings_as_bytes(true);
+        let err = decode_xml(&mut reader, 40).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
     }
 
     // Strict is the default: an unpaired surrogate is a protocol error.

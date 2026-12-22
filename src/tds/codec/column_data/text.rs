@@ -20,22 +20,15 @@ where
     src.read_i32_le().await?; // days
     src.read_u32_le().await?; // second fractions
 
-    let text = match collation {
+    match collation {
         // TEXT
         Some(collation) => {
-            let codec = collation.codec()?;
             let text_len = src.read_u32_le().await? as usize;
             let mut buf = Vec::new();
             crate::sql_read_bytes::read_bytes_into(src, &mut buf, text_len, super::MAX_PREALLOC)
                 .await?;
 
-            if src.context().lossy_codepage() {
-                codec.decode_lossy(buf.as_ref())
-            } else {
-                codec
-                    .decode(buf.as_ref())
-                    .ok_or_else(|| Error::Encoding("invalid sequence".into()))?
-            }
+            super::string::code_page(src.context(), &collation, buf, "invalid sequence")
         }
         // NTEXT
         None => {
@@ -54,27 +47,9 @@ where
             crate::sql_read_bytes::read_bytes_into(src, &mut raw, byte_len, super::MAX_PREALLOC)
                 .await?;
 
-            // `byte_len` is guaranteed even (odd lengths are rejected above),
-            // so every 2-byte chunk is a complete UTF-16LE code unit.
-            let buf: Vec<u16> = raw
-                .chunks(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-
-            // NTEXT may be decoded losslessly when the connection opted in
-            // (`Config::lossy_utf16_decoding`), replacing invalid surrogates
-            // with U+FFFD so legacy rows holding unchecked UCS-2 stay readable.
-            // The odd-length guard above still fires in both modes; it is a
-            // framing (desync) error, not merely bad Unicode.
-            if src.context().lossy_utf16() {
-                String::from_utf16_lossy(&buf[..])
-            } else {
-                String::from_utf16(&buf[..])?
-            }
+            super::string::utf16_value(src.context(), raw, || Error::Utf16)
         }
-    };
-
-    Ok(ColumnData::String(Some(text.into())))
+    }
 }
 
 #[cfg(test)]

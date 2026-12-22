@@ -136,6 +136,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             // front alongside the SPN.
             context.set_lossy_utf16(config.lossy_utf16_decoding);
             context.set_lossy_codepage(config.lossy_codepage_decoding);
+            context.set_undecodable_strings_as_bytes(config.undecodable_strings_as_bytes);
             context
         };
 

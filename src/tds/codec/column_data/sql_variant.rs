@@ -164,16 +164,12 @@ where
             let _max_len = src.read_u16_le().await?;
 
             let buf = read_bytes(src, data_len).await?;
-            let codec = collation.codec()?;
-            let value = if src.context().lossy_codepage() {
-                codec.decode_lossy(buf.as_ref())
-            } else {
-                codec
-                    .decode(buf.as_ref())
-                    .ok_or_else(|| Error::Encoding("sql_variant: invalid sequence".into()))?
-            };
-
-            ColumnData::String(Some(value.into()))
+            super::string::code_page(
+                src.context(),
+                &collation,
+                buf,
+                "sql_variant: invalid sequence",
+            )?
         }
         VarLenType::NChar | VarLenType::NVarchar => {
             // propData = collation (5 bytes) + max length (2 bytes)
@@ -187,8 +183,7 @@ where
                 return Err(Error::Protocol("sql_variant: invalid nchar length".into()));
             }
 
-            let buf: Vec<u16> = buf.chunks(2).map(LittleEndian::read_u16).collect();
-            ColumnData::String(Some(String::from_utf16(&buf)?.into()))
+            super::string::utf16_value(src.context(), buf, || Error::Utf16)?
         }
         VarLenType::BigBinary | VarLenType::BigVarBin => {
             // propData = max length (2 bytes)
@@ -510,6 +505,11 @@ pub(crate) fn encode(dst: &mut BytesMut, data: ColumnData<'_>) -> crate::Result<
                 "sql_variant: xml is not a valid sql_variant base type".into(),
             ));
         }
+        ColumnData::UndecodedString(_) => {
+            return Err(Error::Conversion(
+                "sql_variant: an undecoded string cannot be sent to the server".into(),
+            ));
+        }
         // Every `None` value (and a null XML) is a NULL sql_variant.
         _ => false,
     };
@@ -586,6 +586,75 @@ mod tests {
 
         let data = decode(&mut variant_reader(&payload)).await.unwrap();
         assert_eq!(data, ColumnData::String(Some(text.into())));
+    }
+
+    fn string_variant(base_type: VarLenType, info: u32, sort_id: u8, value: &[u8]) -> Vec<u8> {
+        let mut payload = vec![base_type as u8, 7];
+        payload.extend_from_slice(&info.to_le_bytes());
+        payload.push(sort_id);
+        payload.extend_from_slice(&40u16.to_le_bytes());
+        payload.extend_from_slice(value);
+        payload
+    }
+
+    // A lone surrogate fails a strict read, reads as U+FFFD with lossy UTF-16,
+    // and as its code units with undecodable strings read as bytes.
+    #[tokio::test]
+    async fn decode_nvarchar_with_a_lone_surrogate_by_the_connection_setting() {
+        let payload = string_variant(VarLenType::NVarchar, 0x0409, 0, &[0x00, 0xd8, 0x78, 0x00]);
+
+        let strict = decode(&mut variant_reader(&payload)).await.unwrap_err();
+        assert!(matches!(strict, Error::Utf16), "{strict:?}");
+
+        let mut lossy = variant_reader(&payload);
+        lossy.context_mut().set_lossy_utf16(true);
+        assert_eq!(
+            decode(&mut lossy).await.unwrap(),
+            ColumnData::String(Some("\u{fffd}x".into()))
+        );
+
+        let mut as_bytes = variant_reader(&payload);
+        as_bytes.context_mut().set_lossy_utf16(true);
+        as_bytes
+            .context_mut()
+            .set_undecodable_strings_as_bytes(true);
+        assert_eq!(
+            decode(&mut as_bytes).await.unwrap(),
+            ColumnData::UndecodedString(vec![0x00, 0xd8, 0x78, 0x00].into())
+        );
+    }
+
+    #[tokio::test]
+    async fn decode_varchar_with_an_undefined_byte_as_its_bytes() {
+        // 0xa0 is no character in code page 932.
+        let payload = string_variant(VarLenType::BigVarChar, 0x0411, 0, &[0x41, 0xa0]);
+
+        let mut reader = variant_reader(&payload);
+        reader.context_mut().set_undecodable_strings_as_bytes(true);
+        assert_eq!(
+            decode(&mut reader).await.unwrap(),
+            ColumnData::UndecodedString(vec![0x41, 0xa0].into())
+        );
+    }
+
+    // A `*_UTF8` collation's fUTF8 bit makes the varchar bytes UTF-8, and a
+    // U+FFFD among them is text.
+    #[tokio::test]
+    async fn decode_utf8_varchar_keeps_a_stored_replacement_character() {
+        let text = "中文 café \u{fffd}";
+        let payload = string_variant(
+            VarLenType::BigVarChar,
+            0x0409 | (1 << 26),
+            0,
+            text.as_bytes(),
+        );
+
+        let mut reader = variant_reader(&payload);
+        reader.context_mut().set_undecodable_strings_as_bytes(true);
+        assert_eq!(
+            decode(&mut reader).await.unwrap(),
+            ColumnData::String(Some(text.into()))
+        );
     }
 
     #[tokio::test]

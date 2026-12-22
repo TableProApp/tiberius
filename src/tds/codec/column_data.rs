@@ -158,6 +158,14 @@ pub enum ColumnData<'a> {
     #[cfg_attr(docsrs, doc(cfg(feature = "tds73")))]
     /// DateTime2 value with an offset.
     DateTimeOffset(Option<DateTimeOffset>),
+    /// A character value that is not text in its encoding, as the bytes the
+    /// server sent: UTF-16LE code units for `NCHAR`, `NVARCHAR` and `NTEXT`,
+    /// the collation's code page for `CHAR`, `VARCHAR` and `TEXT`, inside a
+    /// `SQL_VARIANT` or not. Read only with
+    /// [`Config::undecodable_strings_as_bytes`](crate::Config::undecodable_strings_as_bytes),
+    /// and refused as a parameter or bulk value, since the bytes say nothing
+    /// of the text they were meant to be.
+    UndecodedString(Cow<'a, [u8]>),
 }
 
 impl<'a> ColumnData<'a> {
@@ -194,6 +202,7 @@ impl<'a> ColumnData<'a> {
             ColumnData::DateTime2(_) => "datetime2".into(),
             #[cfg(feature = "tds73")]
             ColumnData::DateTimeOffset(_) => "datetimeoffset".into(),
+            ColumnData::UndecodedString(_) => "undecoded string".into(),
         }
     }
 
@@ -909,6 +918,11 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                 dst.extend_from_slice(headers);
                 num.encode(&mut *dst)?;
             }
+            (ColumnData::UndecodedString(_), _) => {
+                return Err(crate::Error::Conversion(
+                    "an undecoded string cannot be sent to the server".into(),
+                ));
+            }
             (data, Some(TypeInfo::VarLenSized(vlc))) if vlc.r#type() == VarLenType::SSVariant => {
                 sql_variant::encode(&mut *dst, data)?;
             }
@@ -1062,6 +1076,66 @@ mod tests {
 
             assert_eq!(decoded_string(value).as_deref(), Some("\u{fffd}"));
         }
+    }
+
+    // With undecodable strings read as bytes, TEXT and NTEXT hand over the
+    // bytes their encoding rejects, whatever the lossy settings.
+    #[tokio::test]
+    async fn text_and_ntext_read_undecodable_values_as_their_bytes() {
+        let mut text = BytesMut::new();
+        text.put_u8(1);
+        text.put_u8(0);
+        text.put_i32_le(0);
+        text.put_u32_le(0);
+        text.put_u32_le(3);
+        text.extend_from_slice(&[0x41, 0xa0, 0x42]);
+        let japanese = Collation::new(0x0411, 0);
+
+        for lossy in [false, true] {
+            for (ty, collation, wire, bytes) in [
+                (
+                    VarLenType::Text,
+                    Some(japanese),
+                    text.clone(),
+                    vec![0x41, 0xa0, 0x42],
+                ),
+                (
+                    VarLenType::NText,
+                    None,
+                    ntext_wire(&[0x00, 0xdc]),
+                    vec![0x00, 0xdc],
+                ),
+            ] {
+                let reader = &mut wire.into_sql_read_bytes();
+                reader.context_mut().set_lossy_utf16(lossy);
+                reader.context_mut().set_lossy_codepage(lossy);
+                reader.context_mut().set_undecodable_strings_as_bytes(true);
+                let value = ColumnData::decode(
+                    reader,
+                    &TypeInfo::VarLenSized(VarLenContext::new(ty, 0, collation)),
+                )
+                .await
+                .unwrap();
+                assert_eq!(value, ColumnData::UndecodedString(bytes.into()), "{ty:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_undecoded_string_is_never_sent() {
+        let value = || ColumnData::UndecodedString(vec![0x00, 0xd8].into());
+        let mut encoded = BytesMut::new();
+        let error = value()
+            .encode(&mut BytesMutWithTypeInfo::new(&mut encoded))
+            .unwrap_err();
+        assert!(matches!(error, crate::Error::Conversion(_)), "{error:?}");
+
+        let variant = TypeInfo::VarLenSized(VarLenContext::new(VarLenType::SSVariant, 8016, None));
+        let error = value()
+            .encode(&mut BytesMutWithTypeInfo::new(&mut encoded).with_type_info(&variant))
+            .unwrap_err();
+        assert!(matches!(error, crate::Error::Conversion(_)), "{error:?}");
+        assert!(encoded.is_empty());
     }
 
     // --- Strict is the default: lone surrogates -> error --------------------

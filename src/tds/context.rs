@@ -32,6 +32,10 @@ pub(crate) struct Context {
     /// [`Config::lossy_codepage_decoding`](crate::Config::lossy_codepage_decoding)
     /// at connect time. Defaults to `false`, independently of `lossy_utf16`.
     lossy_codepage: bool,
+    /// Set from
+    /// [`Config::undecodable_strings_as_bytes`](crate::Config::undecodable_strings_as_bytes)
+    /// at connect time; wins over both lossy flags for character values.
+    undecodable_strings_as_bytes: bool,
 }
 
 impl Context {
@@ -55,6 +59,7 @@ impl Context {
             command_timeout: None,
             lossy_utf16: false,
             lossy_codepage: false,
+            undecodable_strings_as_bytes: false,
         }
     }
 
@@ -127,6 +132,16 @@ impl Context {
     /// Records the code-page decoding preference from the connection config.
     pub(crate) fn set_lossy_codepage(&mut self, lossy: bool) {
         self.lossy_codepage = lossy;
+    }
+
+    /// Whether a character value that is not text in its encoding is read as
+    /// [`ColumnData::UndecodedString`](crate::ColumnData::UndecodedString).
+    pub(crate) fn undecodable_strings_as_bytes(&self) -> bool {
+        self.undecodable_strings_as_bytes
+    }
+
+    pub(crate) fn set_undecodable_strings_as_bytes(&mut self, as_bytes: bool) {
+        self.undecodable_strings_as_bytes = as_bytes;
     }
 
     pub fn transaction_descriptor(&self) -> [u8; 8] {

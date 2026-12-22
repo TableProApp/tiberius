@@ -64,6 +64,7 @@ pub struct Config {
     pub(crate) command_timeout: Option<Duration>,
     pub(crate) lossy_utf16_decoding: bool,
     pub(crate) lossy_codepage_decoding: bool,
+    pub(crate) undecodable_strings_as_bytes: bool,
     #[cfg(any(
         feature = "rustls",
         feature = "native-tls",
@@ -258,6 +259,7 @@ impl Default for Config {
             command_timeout: Some(DEFAULT_COMMAND_TIMEOUT),
             lossy_utf16_decoding: false,
             lossy_codepage_decoding: false,
+            undecodable_strings_as_bytes: false,
             #[cfg(any(
                 feature = "rustls",
                 feature = "native-tls",
@@ -668,10 +670,11 @@ impl Config {
     ///
     /// Scope and guarantees:
     ///
-    /// - Only NVARCHAR/NCHAR (`string`) and NTEXT (`text`) decoding is affected.
-    ///   `XML` columns are always decoded strictly. Code-page
-    ///   (`VARCHAR`/`CHAR`/`TEXT`) columns are controlled independently by
-    ///   [`Config::lossy_codepage_decoding`].
+    /// - Only NVARCHAR/NCHAR and NTEXT values are affected, inside a
+    ///   `SQL_VARIANT` or not. `XML` columns are always decoded strictly.
+    ///   Code-page (`VARCHAR`/`CHAR`/`TEXT`) columns are controlled
+    ///   independently by [`Config::lossy_codepage_decoding`], and
+    ///   [`Config::undecodable_strings_as_bytes`] takes precedence over both.
     /// - Framing/length validation is always enforced: an odd byte length for a
     ///   UTF-16 value is still a protocol error in both modes, because it
     ///   indicates a desynced stream rather than merely bad Unicode.
@@ -738,6 +741,36 @@ impl Config {
     /// See [`Config::lossy_codepage_decoding`] for the scope of this option.
     pub fn get_lossy_codepage_decoding(&self) -> bool {
         self.lossy_codepage_decoding
+    }
+
+    /// Reads a character row value that is not text in its encoding as
+    /// [`ColumnData::UndecodedString`](crate::ColumnData::UndecodedString),
+    /// holding the bytes the server sent.
+    ///
+    /// Defaults to `false`. A lossy decode cannot tell a replaced sequence from
+    /// a stored `U+FFFD`, and a strict one fails the whole response; with this
+    /// option the caller sees exactly which values are not text.
+    ///
+    /// Applies to `CHAR`, `VARCHAR`, `TEXT`, `NCHAR`, `NVARCHAR` and `NTEXT`
+    /// values, and to those types inside a `SQL_VARIANT`, and takes precedence
+    /// over [`Config::lossy_codepage_decoding`] and
+    /// [`Config::lossy_utf16_decoding`] for them. `XML`, unknown collations and
+    /// malformed protocol lengths still produce errors.
+    ///
+    /// ```
+    /// let mut config = tiberius::Config::new();
+    /// config.undecodable_strings_as_bytes(true);
+    /// ```
+    pub fn undecodable_strings_as_bytes(&mut self, as_bytes: bool) {
+        self.undecodable_strings_as_bytes = as_bytes;
+    }
+
+    /// Returns whether a character value that is not text in its encoding is
+    /// read as its bytes.
+    ///
+    /// See [`Config::undecodable_strings_as_bytes`].
+    pub fn get_undecodable_strings_as_bytes(&self) -> bool {
+        self.undecodable_strings_as_bytes
     }
 
     /// Supplies a client certificate and private key used to authenticate the
@@ -1221,6 +1254,14 @@ impl ConfigBuilder {
     /// See [`Config::lossy_codepage_decoding`] for the scope of this option.
     pub fn lossy_codepage_decoding(mut self, lossy: bool) -> Self {
         self.inner.lossy_codepage_decoding = lossy;
+        self
+    }
+
+    /// Reads undecodable character values as their bytes. Defaults to `false`.
+    ///
+    /// See [`Config::undecodable_strings_as_bytes`].
+    pub fn undecodable_strings_as_bytes(mut self, as_bytes: bool) -> Self {
+        self.inner.undecodable_strings_as_bytes = as_bytes;
         self
     }
 
@@ -1709,6 +1750,20 @@ mod tests {
         config.lossy_codepage_decoding(false);
         assert!(!config.get_lossy_codepage_decoding());
         assert!(config.get_lossy_utf16_decoding());
+    }
+
+    #[test]
+    fn undecodable_strings_as_bytes_defaults_off_and_sets() {
+        let mut config = Config::new();
+        assert!(!config.get_undecodable_strings_as_bytes());
+        config.undecodable_strings_as_bytes(true);
+        assert!(config.get_undecodable_strings_as_bytes());
+        assert!(!config.get_lossy_codepage_decoding());
+        assert!(!config.get_lossy_utf16_decoding());
+        assert!(Config::builder()
+            .undecodable_strings_as_bytes(true)
+            .build()
+            .get_undecodable_strings_as_bytes());
     }
 
     #[test]
