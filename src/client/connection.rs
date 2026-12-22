@@ -278,9 +278,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         E: Sized + Encode<BytesMut>,
     {
         self.ensure_not_poisoned()?;
-        self.flushed = false;
         let packet_size = (self.context.packet_size() as usize) - HEADER_BYTES;
 
+        // A value that fails to encode sends nothing, so the previous
+        // response stays flushed; `write_to_wire` marks the stream unflushed
+        // once a packet goes out. Marking it here left the next request
+        // draining a response that never comes.
         let mut payload = BytesMut::new();
         item.encode(&mut payload)?;
 

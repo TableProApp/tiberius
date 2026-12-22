@@ -2903,6 +2903,110 @@ async fn lossy_codepage_config_reaches_decoder() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn undecodable_strings_as_bytes_reaches_decoder() -> Result<()> {
+    use tiberius::ColumnData;
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+    let mut config = tiberius::Config::from_ado_string(&CONN_STR)?;
+    config.undecodable_strings_as_bytes(true);
+    let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
+    tcp.set_nodelay(true)?;
+    let mut client = tiberius::Client::connect(config, tcp.compat_write()).await?;
+
+    let rows = client
+        .simple_query(
+            // A varbinary keeps its bytes in a varchar column: 0xA0 is no
+            // character in code page 932.
+            "SET NOCOUNT ON;
+             DECLARE @legacy TABLE (v varchar(2) COLLATE Japanese_CI_AS);
+             INSERT INTO @legacy VALUES (0x41A0);
+             SELECT NCHAR(0xD800) + N'x', CAST(NCHAR(0xDC00) AS nvarchar(max)),
+                    CAST(NCHAR(0xD800) AS sql_variant), v, NCHAR(0xFFFD)
+             FROM @legacy",
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    let cells: Vec<ColumnData<'static>> = rows[0].cells().map(|(_, data)| data.clone()).collect();
+
+    assert_eq!(
+        cells,
+        [
+            ColumnData::UndecodedString(vec![0x00, 0xd8, 0x78, 0x00].into()),
+            ColumnData::UndecodedString(vec![0x00, 0xdc].into()),
+            ColumnData::UndecodedString(vec![0x00, 0xd8].into()),
+            ColumnData::UndecodedString(vec![0x41, 0xa0].into()),
+            ColumnData::String(Some("\u{fffd}".into())),
+        ]
+    );
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn a_message_quoting_a_lone_surrogate_is_the_server_error<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let error = conn
+        .simple_query("SELECT CAST(NCHAR(0xD800) + N'x' AS int)")
+        .await?
+        .into_results()
+        .await
+        .unwrap_err();
+
+    match error {
+        tiberius::error::Error::Server(token) => {
+            assert_eq!(token.code(), 245);
+            assert!(
+                token.message().contains("'\u{fffd}x'"),
+                "{}",
+                token.message()
+            );
+        }
+        other => panic!("not the server's error: {other:?}"),
+    }
+
+    let named = conn
+        .simple_query(
+            "DECLARE @s nvarchar(100) = N'SELECT 1 AS [a' + NCHAR(0xD800) + N']'; EXEC(@s)",
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    assert_eq!(named[0].columns()[0].name(), "a\u{fffd}");
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn a_value_that_fails_to_encode_leaves_the_connection_usable<S>(
+    mut conn: tiberius::Client<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let undecoded = tiberius::ColumnData::UndecodedString(vec![0x00, 0xd8].into());
+    let refused = conn.query("SELECT @P1", &[&undecoded]).await.map(|_| ());
+    assert!(
+        matches!(refused, Err(tiberius::error::Error::Conversion(_))),
+        "{refused:?}"
+    );
+
+    let row = conn
+        .query("SELECT @P1", &[&7i32])
+        .await?
+        .into_row()
+        .await?
+        .unwrap();
+    assert_eq!(Some(7i32), row.get(0));
+
+    Ok(())
+}
+
 #[test_on_runtimes(connection_string = "APP_NAME_CONN_STR")]
 async fn application_name_should_be_set_correctly<S>(mut conn: tiberius::Client<S>) -> Result<()>
 where
