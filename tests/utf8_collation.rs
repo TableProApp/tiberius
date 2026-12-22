@@ -20,6 +20,22 @@ static CONN_STR: Lazy<String> = Lazy::new(|| {
 const UTF8_COLLATION: &str = "Latin1_General_100_CI_AS_SC_UTF8";
 const SAMPLE: &str = "中文 café";
 
+// SQL Server 2017 has no *_UTF8 collation, and the test matrix still runs it.
+async fn supports_utf8<S>(conn: &mut tiberius::Client<S>) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let row = conn
+        .query(
+            "SELECT COUNT(*) FROM sys.fn_helpcollations() WHERE name = @P1",
+            &[&UTF8_COLLATION],
+        )
+        .await?
+        .into_row()
+        .await?;
+    Ok(row.and_then(|row| row.get::<i32, _>(0)) == Some(1))
+}
+
 /// A `sql_variant` holding a `varchar` with a `*_UTF8` collation is sent as
 /// `BigVarChar` with the `fUTF8` collation flag, so its bytes must be decoded
 /// as UTF-8 rather than with the LCID's legacy code page.
@@ -28,6 +44,10 @@ async fn utf8_collation_sql_variant_decodes_as_utf8<S>(mut conn: tiberius::Clien
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    if !supports_utf8(&mut conn).await? {
+        return Ok(());
+    }
+
     // The cast to varchar must carry the UTF-8 collation; a plain
     // `CAST(N'...' AS varchar)` would use the database default code page and
     // turn the Chinese characters into `?`.
@@ -47,6 +67,10 @@ async fn utf8_collation_temp_table_round_trip<S>(mut conn: tiberius::Client<S>) 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    if !supports_utf8(&mut conn).await? {
+        return Ok(());
+    }
+
     conn.simple_query(format!(
         "CREATE TABLE #u8_roundtrip (c varchar(50) COLLATE {UTF8_COLLATION} NULL)"
     ))
@@ -76,6 +100,10 @@ async fn utf8_collation_bulk_insert_round_trip<S>(mut conn: tiberius::Client<S>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    if !supports_utf8(&mut conn).await? {
+        return Ok(());
+    }
+
     conn.simple_query(format!(
         "CREATE TABLE #u8_bulk (c varchar(50) COLLATE {UTF8_COLLATION} NULL)"
     ))

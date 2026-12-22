@@ -72,14 +72,18 @@ pub(crate) fn code_page(
 ) -> crate::Result<ColumnData<'static>> {
     let codec = collation.codec()?;
 
-    if let Some(text) = codec.decode(&bytes) {
-        Ok(ColumnData::String(Some(text.into())))
-    } else if context.undecodable_strings_as_bytes() {
-        Ok(ColumnData::UndecodedString(bytes.into()))
-    } else if context.lossy_codepage() {
-        Ok(ColumnData::String(Some(codec.decode_lossy(&bytes).into())))
-    } else {
-        Err(Error::Encoding(strict_error.into()))
+    // Lossy without the bytes option decodes once, as the strict pass would
+    // only be thrown away on a bad sequence.
+    if context.lossy_codepage() && !context.undecodable_strings_as_bytes() {
+        return Ok(ColumnData::String(Some(codec.decode_lossy(&bytes).into())));
+    }
+
+    match codec.decode(&bytes) {
+        Some(text) => Ok(ColumnData::String(Some(text.into()))),
+        None if context.undecodable_strings_as_bytes() => {
+            Ok(ColumnData::UndecodedString(bytes.into()))
+        }
+        None => Err(Error::Encoding(strict_error.into())),
     }
 }
 
@@ -92,17 +96,20 @@ pub(crate) fn utf16_value(
     bytes: Vec<u8>,
     strict_error: impl FnOnce() -> Error,
 ) -> crate::Result<ColumnData<'static>> {
+    if context.lossy_utf16() && !context.undecodable_strings_as_bytes() {
+        return Ok(ColumnData::String(Some(
+            char::decode_utf16(code_units(&bytes))
+                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect::<String>()
+                .into(),
+        )));
+    }
+
     match utf16(&bytes) {
         Some(text) => Ok(ColumnData::String(Some(text.into()))),
         None if context.undecodable_strings_as_bytes() => {
             Ok(ColumnData::UndecodedString(bytes.into()))
         }
-        None if context.lossy_utf16() => Ok(ColumnData::String(Some(
-            char::decode_utf16(code_units(&bytes))
-                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect::<String>()
-                .into(),
-        ))),
         None => Err(strict_error()),
     }
 }
