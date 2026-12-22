@@ -23,6 +23,8 @@ where
     match collation {
         // TEXT
         Some(collation) => {
+            // An unknown collation fails before a large value is buffered.
+            collation.codec()?;
             let text_len = src.read_u32_le().await? as usize;
             let mut buf = Vec::new();
             crate::sql_read_bytes::read_bytes_into(src, &mut buf, text_len, super::MAX_PREALLOC)

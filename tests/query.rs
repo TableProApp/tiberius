@@ -2996,12 +2996,15 @@ where
         "{refused:?}"
     );
 
-    let row = conn
-        .query("SELECT @P1", &[&7i32])
-        .await?
-        .into_row()
-        .await?
-        .unwrap();
+    // Without the fix the next request drains a response that never comes,
+    // so a deadline turns that hang into a failure.
+    let next = async { conn.query("SELECT @P1", &[&7i32]).await?.into_row().await };
+    let deadline = futures_timer::Delay::new(std::time::Duration::from_secs(30));
+    futures_util::pin_mut!(next);
+    let row = match futures_util::future::select(next, deadline).await {
+        futures_util::future::Either::Left((row, _)) => row?.unwrap(),
+        futures_util::future::Either::Right(_) => panic!("the next request hung"),
+    };
     assert_eq!(Some(7i32), row.get(0));
 
     Ok(())
